@@ -210,7 +210,8 @@ def login(username: str, password: str) -> dict:
     elif clean_username == "contractor":
         valid_passwords.update(["contractor123", "contract123"])
     
-    if password not in valid_passwords:
+    clean_password = password.strip() if password else ""
+    if password not in valid_passwords and clean_password not in valid_passwords:
         return None
         
     token = create_token(clean_username, user["role"], user["name"])

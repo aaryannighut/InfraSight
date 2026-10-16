@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { motion, AnimatePresence } from "framer-motion";
-import { Lock, User, ArrowRight, AlertTriangle, Shield, ChevronDown, UserCircle, Briefcase, Wrench, ArrowLeft } from "lucide-react";
+import { Lock, User, ArrowRight, AlertTriangle, Shield, ChevronDown, UserCircle, Briefcase, Wrench, ArrowLeft, Eye, EyeOff } from "lucide-react";
 
 const API_URL = import.meta.env.VITE_API_URL ?? "";
 
@@ -32,6 +32,7 @@ export default function LoginPage({ onLogin, onBack }) {
   const [role, setRole] = useState("");
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
   const [name, setName] = useState("");
   const [isSignUpMode, setIsSignUpMode] = useState(false);
   const [error, setError] = useState("");
@@ -62,8 +63,12 @@ export default function LoginPage({ onLogin, onBack }) {
       fd.append("password", password);
       const res = await fetch(`${API_URL}/auth/register`, { method: "POST", body: fd });
       if (!res.ok) {
-        const errData = await res.json().catch(() => ({}));
-        setError(errData.detail || "Registration failed. Username may already exist.");
+        if (res.status === 502 || res.status === 503 || res.status === 504) {
+          setError("Backend server is offline or unreachable (502 Bad Gateway). Please ensure the FastAPI backend is running on port 8000.");
+        } else {
+          const errData = await res.json().catch(() => ({}));
+          setError(errData.detail || "Registration failed. Username may already exist.");
+        }
         setLoading(false);
         return;
       }
@@ -72,7 +77,7 @@ export default function LoginPage({ onLogin, onBack }) {
       sessionStorage.setItem("crackwatch_user", JSON.stringify(data));
       onLogin(data);
     } catch {
-      setError("Server not reachable. Please try again.");
+      setError("Server not reachable. Please ensure the backend server is running.");
     }
     setLoading(false);
   };
@@ -89,11 +94,18 @@ export default function LoginPage({ onLogin, onBack }) {
 
     try {
       const fd = new FormData();
-      fd.append("username", username);
-      fd.append("password", password);
+      fd.append("username", username.trim());
+      fd.append("password", password.trim());
       const res = await fetch(`${API_URL}/auth/login`, { method: "POST", body: fd });
       if (!res.ok) {
-        setError("Invalid credentials. Please check your username and password.");
+        if (res.status === 401) {
+          setError("Invalid credentials. Please check your username and password.");
+        } else if (res.status === 502 || res.status === 503 || res.status === 504) {
+          setError("Backend server is offline or unreachable (502 Bad Gateway). Please make sure the FastAPI backend is running on port 8000.");
+        } else {
+          const errData = await res.json().catch(() => ({}));
+          setError(errData.detail || `Login error (${res.status}). Please check backend status.`);
+        }
         setLoading(false);
         return;
       }
@@ -110,7 +122,7 @@ export default function LoginPage({ onLogin, onBack }) {
       sessionStorage.setItem("crackwatch_user", JSON.stringify(data));
       onLogin(data);
     } catch {
-      setError("Server not reachable. Please try again.");
+      setError("Server not reachable. Please ensure the backend server is running.");
     }
     setLoading(false);
   };
@@ -337,13 +349,21 @@ export default function LoginPage({ onLogin, onBack }) {
                     <Lock className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-white/20" />
                     <input
                       id="login-password"
-                      type="password"
+                      type={showPassword ? "text" : "password"}
                       value={password}
                       onChange={e => setPassword(e.target.value)}
                       placeholder="Enter password"
-                      className="w-full pl-10 pr-4 py-3 rounded-xl bg-white/[0.04] text-white text-sm outline-none placeholder-white/15 focus:ring-1 focus:ring-[#4edea3]/30 transition-all border border-white/[0.04] focus:border-[#4edea3]/20"
+                      className="w-full pl-10 pr-10 py-3 rounded-xl bg-white/[0.04] text-white text-sm outline-none placeholder-white/15 focus:ring-1 focus:ring-[#4edea3]/30 transition-all border border-white/[0.04] focus:border-[#4edea3]/20"
                       autoComplete={isSignUpMode ? "new-password" : "current-password"}
                     />
+                    <button
+                      type="button"
+                      onClick={() => setShowPassword(!showPassword)}
+                      className="absolute right-3 top-1/2 -translate-y-1/2 text-white/30 hover:text-white/70 transition-colors p-1"
+                      tabIndex={-1}
+                    >
+                      {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
                   </div>
                 </div>
 
