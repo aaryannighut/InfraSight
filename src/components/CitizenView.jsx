@@ -7,6 +7,7 @@ import {
   Map as MapIcon, Loader2, RefreshCw, Eye
 } from "lucide-react";
 import GovtMap from "./GovtMap";
+import LiveLocationMapModal, { InlineLocationPreviewMap } from "./LiveLocationMapModal";
 
 const API_URL = import.meta.env.VITE_API_URL ?? "";
 
@@ -76,6 +77,11 @@ export default function CitizenView({ user, onLogout }) {
   const [lng, setLng] = useState("72.8777");
   const [locLoading, setLocLoading] = useState(false);
   const [gpsStatus, setGpsStatus] = useState("");
+  const [gpsAccuracy, setGpsAccuracy] = useState(null);
+  const [gpsError, setGpsError] = useState("");
+  const [hasLiveGps, setHasLiveGps] = useState(false);
+  const [mapPickerOpen, setMapPickerOpen] = useState(false);
+  const [viewingReportPin, setViewingReportPin] = useState(null);
 
   useEffect(() => {
     fetchMyReports();
@@ -108,45 +114,85 @@ export default function CitizenView({ user, onLogout }) {
     } catch { /* silent fallback */ }
   };
 
+  const reverseGeocodeCoords = async (latitude, longitude) => {
+    try {
+      const res = await fetch(
+        `https://nominatim.openstreetmap.org/reverse?format=json&lat=${latitude}&lon=${longitude}`
+      );
+      if (res.ok) {
+        const data = await res.json();
+        const addr = data.address || {};
+        const landmark =
+          addr.road || addr.suburb || addr.neighbourhood || addr.city || "Current Location";
+        const fullLoc = `${landmark}, ${addr.city || addr.state || ""}`
+          .replace(/^,\s*/, "")
+          .replace(/,\s*$/, "");
+        setLocationName(fullLoc || `Live GPS (${latitude}, ${longitude})`);
+        return;
+      }
+    } catch { /* silent fallback */ }
+    setLocationName(`Live GPS Pin (${latitude}° N, ${longitude}° E)`);
+  };
+
   const handleDetectLiveLocation = () => {
     if (!navigator.geolocation) {
       setUploadError("Geolocation is not supported by your browser");
+      setGpsError("Geolocation is not supported by your browser.");
       return;
     }
+    if (typeof window !== "undefined" && !window.isSecureContext) {
+      const msg = "Live browser GPS requires HTTPS (or localhost).";
+      setUploadError(msg);
+      setGpsError(msg);
+      return;
+    }
+
     setLocLoading(true);
     setGpsStatus("");
+    setGpsError("");
     setUploadError("");
+    setMapPickerOpen(true);
 
     navigator.geolocation.getCurrentPosition(
       async (pos) => {
-        const latitude = pos.coords.latitude.toFixed(4);
-        const longitude = pos.coords.longitude.toFixed(4);
+        const latitude = pos.coords.latitude.toFixed(6);
+        const longitude = pos.coords.longitude.toFixed(6);
+        const acc = Number.isFinite(pos.coords.accuracy) ? Math.round(pos.coords.accuracy) : null;
         setLat(latitude);
         setLng(longitude);
+        setGpsAccuracy(acc);
+        setHasLiveGps(true);
 
-        try {
-          const res = await fetch(`https://nominatim.openstreetmap.org/reverse?format=json&lat=${latitude}&lon=${longitude}`);
-          if (res.ok) {
-            const data = await res.json();
-            const addr = data.address || {};
-            const landmark = addr.road || addr.suburb || addr.neighbourhood || addr.city || "Current Location";
-            const fullLoc = `${landmark}, ${addr.city || addr.state || ""}`.replace(/^,\s*/, "").replace(/,\s*$/, "");
-            setLocationName(fullLoc || `Live GPS (${latitude}, ${longitude})`);
-          } else {
-            setLocationName(`Live GPS Pin (${latitude}° N, ${longitude}° E)`);
-          }
-        } catch {
-          setLocationName(`Live GPS Pin (${latitude}° N, ${longitude}° E)`);
-        }
-        setGpsStatus(`GPS Captured: ${latitude}° N, ${longitude}° E`);
+        await reverseGeocodeCoords(latitude, longitude);
+        setGpsStatus(
+          `Exact GPS Captured: ${latitude}° N, ${longitude}° E${acc != null ? ` (±${acc}m)` : ""}`
+        );
         setLocLoading(false);
       },
       (err) => {
         setLocLoading(false);
-        setUploadError(`Could not detect live location: ${err.message}`);
+        const msg =
+          err.code === 1
+            ? "Location permission denied. Enable Location Access in browser settings and retry."
+            : err.code === 2
+            ? "Device GPS signal unavailable. Enable Location Services and retry."
+            : `Could not detect live location: ${err.message}`;
+        setGpsError(msg);
+        setUploadError(msg);
       },
-      { enableHighAccuracy: true, timeout: 10000 }
+      { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 }
     );
+  };
+
+  const handleManualPinSelect = async (newLat, newLng) => {
+    const latitude = Number(newLat).toFixed(6);
+    const longitude = Number(newLng).toFixed(6);
+    setLat(latitude);
+    setLng(longitude);
+    setGpsAccuracy(null);
+    setHasLiveGps(true);
+    await reverseGeocodeCoords(latitude, longitude);
+    setGpsStatus(`Exact Map Pin Set: ${latitude}° N, ${longitude}° E`);
   };
 
   const handleMediaSelect = (e) => {
@@ -222,6 +268,9 @@ export default function CitizenView({ user, onLogout }) {
         setPreviewUrl(null);
         setDescription("");
         setLocationName("");
+        setGpsStatus("");
+        setGpsAccuracy(null);
+        setHasLiveGps(false);
         fetchMyReports();
       } else {
         throw new Error("Submission failed");
@@ -643,9 +692,28 @@ export default function CitizenView({ user, onLogout }) {
                         </div>
 
                         {gpsStatus && (
-                          <div className="flex items-center gap-1.5 mt-2 text-[11px] text-[#4edea3] font-semibold bg-[#4edea3]/10 px-3 py-1.5 rounded-lg border border-[#4edea3]/20">
-                            <CheckCircle className="w-3.5 h-3.5 text-[#4edea3]" />
-                            <span>{gpsStatus}</span>
+                          <div className="space-y-2 mt-2">
+                            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#4edea3] font-semibold bg-[#4edea3]/10 px-3 py-2 rounded-lg border border-[#4edea3]/25">
+                              <div className="flex items-center gap-1.5">
+                                <CheckCircle className="w-3.5 h-3.5 text-[#4edea3] flex-shrink-0" />
+                                <span>{gpsStatus}</span>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => setMapPickerOpen(true)}
+                                className="px-2.5 py-1 rounded-md bg-[#5de6ff]/15 border border-[#5de6ff]/30 text-[#5de6ff] text-[10px] font-bold hover:bg-[#5de6ff]/25 transition-colors cursor-pointer flex items-center gap-1"
+                              >
+                                <MapIcon className="w-3 h-3" /> View / Adjust Pin on Map
+                              </button>
+                            </div>
+                            {hasLiveGps && !mapPickerOpen && (
+                              <InlineLocationPreviewMap
+                                latitude={lat}
+                                longitude={lng}
+                                accuracy={gpsAccuracy}
+                                onOpenModal={() => setMapPickerOpen(true)}
+                              />
+                            )}
                           </div>
                         )}
                       </div>
@@ -758,9 +826,18 @@ export default function CitizenView({ user, onLogout }) {
                                   {r.sector || "Road"}
                                 </span>
                               </div>
-                              <p className="text-xs text-white/70 mt-1 flex items-center gap-1">
+                              <p className="text-xs text-white/70 mt-1 flex items-center gap-1.5 flex-wrap">
                                 <MapPin className="w-3.5 h-3.5 text-[#5de6ff]" />
                                 <span>{locName}</span>
+                                {Number.isFinite(Number(r.latitude)) && Number.isFinite(Number(r.longitude)) && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setViewingReportPin(r)}
+                                    className="px-2 py-0.5 rounded-md bg-[#5de6ff]/10 border border-[#5de6ff]/25 text-[#5de6ff] text-[10px] font-bold hover:bg-[#5de6ff]/20 transition-colors cursor-pointer"
+                                  >
+                                    📍 {Number(r.latitude).toFixed(5)}, {Number(r.longitude).toFixed(5)} · View Map
+                                  </button>
+                                )}
                               </p>
                               <p className="text-[10px] text-white/30 mt-0.5">
                                 Report ID: <span className="font-mono text-white/50 font-bold">{r.id}</span> · Submitted by <span className="text-white/60 font-semibold">{r.reporter || user?.name}</span>
@@ -893,6 +970,35 @@ export default function CitizenView({ user, onLogout }) {
           </AnimatePresence>
         </div>
       </main>
+      {/* Live GPS Map Picker Modal (triggered by Detect Live Location) */}
+      <LiveLocationMapModal
+        isOpen={mapPickerOpen}
+        onClose={() => setMapPickerOpen(false)}
+        mode="picker"
+        latitude={hasLiveGps ? lat : (locLoading ? null : lat)}
+        longitude={hasLiveGps ? lng : (locLoading ? null : lng)}
+        accuracy={gpsAccuracy}
+        locationName={locationName}
+        title="Live GPS Location Pin"
+        subtitle="Inspectors and Contractors will see this exact location on their map"
+        loading={locLoading}
+        error={gpsError}
+        onReDetect={handleDetectLiveLocation}
+        onSelectCoords={handleManualPinSelect}
+      />
+
+      {/* Exact Location Viewer Modal for Submitted Reports */}
+      <LiveLocationMapModal
+        isOpen={Boolean(viewingReportPin)}
+        onClose={() => setViewingReportPin(null)}
+        mode="viewer"
+        latitude={viewingReportPin?.latitude}
+        longitude={viewingReportPin?.longitude}
+        locationName={viewingReportPin?.location_name || viewingReportPin?.location?.name}
+        reportId={viewingReportPin?.id}
+        title="Submitted Report Exact Location"
+        subtitle="Exact GPS coordinates submitted to Inspector & Contractor"
+      />
     </div>
   );
 }

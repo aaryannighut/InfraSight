@@ -4,8 +4,10 @@ import {
   ClipboardList, MapPin, CheckCircle, XCircle, Clock,
   AlertTriangle, User, LogOut, ChevronRight, Activity,
   FileCheck, BarChart3, Eye, Loader2, UserPlus, ListOrdered,
-  Send, ShieldCheck, Sparkles, Building2, Wrench, Calendar, Plus, RefreshCw, Filter, ArrowUpDown, Camera
+  Send, ShieldCheck, Sparkles, Building2, Wrench, Calendar, Plus, RefreshCw, Filter, ArrowUpDown, Camera, Radio
 } from "lucide-react";
+import { formatRelativeTime } from "@/lib/locationTracking";
+import LiveLocationMapModal from "./LiveLocationMapModal";
 
 const API_URL = import.meta.env.VITE_API_URL ?? "";
 
@@ -92,6 +94,8 @@ export default function InspectorView({ user, onLogout, tabOnly }) {
   const currentTab = tabOnly || activeTab;
   const [reports, setReports] = useState([]);
   const [contractors, setContractors] = useState([]);
+  const [liveLocations, setLiveLocations] = useState([]);
+  const [mapViewReport, setMapViewReport] = useState(null);
   const [loading, setLoading] = useState(true);
 
   // Queue Filter & Sorting state
@@ -131,9 +135,12 @@ export default function InspectorView({ user, onLogout, tabOnly }) {
     if (isInitial) setLoading(true);
     try {
       const token = sessionStorage.getItem("crackwatch_token") || localStorage.getItem("crackwatch_token");
-      const [reportsRes, contractorRes] = await Promise.all([
+      const [reportsRes, contractorRes, locationsRes] = await Promise.all([
         fetch(`${API_URL}/admin/reports/map`, { headers: { Authorization: `Bearer ${token}` } }),
         fetch(`${API_URL}/inspector/contractors`),
+        token
+          ? fetch(`${API_URL}/inspector/contractor-locations`, { headers: { Authorization: `Bearer ${token}` } })
+          : Promise.resolve(null),
       ]);
 
       if (reportsRes.ok) {
@@ -147,6 +154,10 @@ export default function InspectorView({ user, onLogout, tabOnly }) {
         if (ctrs.length > 0) {
           setSelectedContractor((prev) => prev || ctrs[0].username);
         }
+      }
+      if (locationsRes && locationsRes.ok) {
+        const ldata = await locationsRes.json();
+        setLiveLocations(ldata.contractors || []);
       }
     } catch { /* silent */ }
     if (isInitial) setLoading(false);
@@ -408,6 +419,17 @@ export default function InspectorView({ user, onLogout, tabOnly }) {
                             <p className="text-xs text-white/40 mt-0.5">{r.damage_type || "Infrastructure defect detected"}</p>
                             {r.description && <p className="text-xs text-white/60 mt-1 italic">"{r.description}"</p>}
                             <p className="text-[10px] text-white/25 mt-1">Report ID: <span className="font-mono text-white/50">{r.id}</span> · Submitted by {r.reporter || "Citizen"}</p>
+                            {Number.isFinite(Number(r.latitude ?? r.location?.latitude)) &&
+                              Number.isFinite(Number(r.longitude ?? r.location?.longitude)) && (
+                                <button
+                                  type="button"
+                                  onClick={() => setMapViewReport(r)}
+                                  className="mt-1.5 px-2.5 py-1 rounded-lg bg-[#5de6ff]/10 border border-[#5de6ff]/30 text-[#5de6ff] text-[10px] font-bold hover:bg-[#5de6ff]/20 transition-colors cursor-pointer inline-flex items-center gap-1"
+                                >
+                                  <MapPin className="w-3 h-3" />
+                                  View Exact Pin ({Number(r.latitude ?? r.location?.latitude).toFixed(5)}, {Number(r.longitude ?? r.location?.longitude).toFixed(5)})
+                                </button>
+                              )}
                           </div>
                         </div>
 
@@ -652,6 +674,19 @@ export default function InspectorView({ user, onLogout, tabOnly }) {
                                 <span>{locName}</span>
                               </div>
                               <p className="text-[10px] text-white/30 pl-5">Submitted by: {reporterName} · Sector: <span className="uppercase text-white/60 font-bold">{sectorName}</span></p>
+                              {Number.isFinite(Number(r.latitude ?? r.location?.latitude)) &&
+                                Number.isFinite(Number(r.longitude ?? r.location?.longitude)) && (
+                                  <div className="pl-5 pt-1">
+                                    <button
+                                      type="button"
+                                      onClick={() => setMapViewReport(r)}
+                                      className="px-2.5 py-1 rounded-lg bg-[#5de6ff]/10 border border-[#5de6ff]/30 text-[#5de6ff] text-[10px] font-bold hover:bg-[#5de6ff]/20 transition-colors cursor-pointer inline-flex items-center gap-1"
+                                    >
+                                      <MapPin className="w-3 h-3" />
+                                      View Exact Location ({Number(r.latitude ?? r.location?.latitude).toFixed(5)}, {Number(r.longitude ?? r.location?.longitude).toFixed(5)})
+                                    </button>
+                                  </div>
+                                )}
                             </div>
                           </div>
 
@@ -767,6 +802,9 @@ export default function InspectorView({ user, onLogout, tabOnly }) {
                   {activeAssignedReports.map((r, i) => {
                     const decision = r.contractor_decision || (r.status === "assigned" ? "pending" : r.status);
                     const cost = getReportInspectorCost(r);
+                    const liveLoc = liveLocations.find(
+                      (loc) => loc.work_order_id === r.id || loc.contractor_id === r.assigned_to
+                    );
 
                     return (
                       <div key={r.id || i} className="bg-white/[0.03] border border-white/[0.06] rounded-2xl p-5 space-y-4 hover:border-white/10 transition-all">
@@ -780,8 +818,25 @@ export default function InspectorView({ user, onLogout, tabOnly }) {
                               <span className="text-[10px] px-2.5 py-0.5 rounded-full font-bold uppercase bg-yellow-500/10 text-yellow-300">
                                 Priority: {r.priority || "Medium"}
                               </span>
+                              {liveLoc && (
+                                <span className="text-[10px] px-2.5 py-0.5 rounded-full font-bold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 inline-flex items-center gap-1">
+                                  <Radio className="w-3 h-3 animate-pulse" />
+                                  GPS Live · {formatRelativeTime(liveLoc.updated_at)} ({Number(liveLoc.latitude).toFixed(4)}, {Number(liveLoc.longitude).toFixed(4)})
+                                </span>
+                              )}
                             </div>
                             <p className="text-xs text-white/40">Defect: {r.damage_type || "Infrastructure Damage"}</p>
+                            {Number.isFinite(Number(r.latitude ?? r.location?.latitude)) &&
+                              Number.isFinite(Number(r.longitude ?? r.location?.longitude)) && (
+                                <button
+                                  type="button"
+                                  onClick={() => setMapViewReport(r)}
+                                  className="mt-1 px-2.5 py-1 rounded-lg bg-[#5de6ff]/10 border border-[#5de6ff]/30 text-[#5de6ff] text-[10px] font-bold hover:bg-[#5de6ff]/20 transition-colors cursor-pointer inline-flex items-center gap-1"
+                                >
+                                  <MapPin className="w-3 h-3" />
+                                  View Site &amp; Crew Map ({Number(r.latitude ?? r.location?.latitude).toFixed(5)}, {Number(r.longitude ?? r.location?.longitude).toFixed(5)})
+                                </button>
+                              )}
                           </div>
 
                           {/* Contractor Info & Decision Badge */}
@@ -1286,6 +1341,27 @@ export default function InspectorView({ user, onLogout, tabOnly }) {
             </motion.div>
           </div>
         )}
+        {/* EXACT REPORT LOCATION MODAL */}
+        <LiveLocationMapModal
+          isOpen={Boolean(mapViewReport)}
+          onClose={() => setMapViewReport(null)}
+          mode="viewer"
+          latitude={mapViewReport?.latitude ?? mapViewReport?.location?.latitude}
+          longitude={mapViewReport?.longitude ?? mapViewReport?.location?.longitude}
+          locationName={mapViewReport?.location_name || mapViewReport?.location?.name || "Reported Damage Site"}
+          reportId={mapViewReport?.id}
+          title="Exact Citizen-Pinned Location"
+          subtitle="Exact GPS coordinates captured by citizen (with live contractor if active)"
+          contractorLocation={
+            mapViewReport
+              ? liveLocations.find(
+                  (loc) =>
+                    loc.work_order_id === mapViewReport.id ||
+                    (mapViewReport.assigned_to && loc.contractor_id === mapViewReport.assigned_to)
+                ) || null
+              : null
+          }
+        />
       </main>
     </div>
   );

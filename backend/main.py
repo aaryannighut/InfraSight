@@ -12,7 +12,7 @@ from collections import defaultdict
 from typing import Optional
 from pathlib import Path
 
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Request
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Request, Depends, WebSocket, WebSocketDisconnect, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from dotenv import load_dotenv
@@ -20,7 +20,16 @@ from dotenv import load_dotenv
 from inference import get_detector, check_image_authenticity
 from severity import compute_severity, compute_overall_stats
 from cost_engine import estimate_cost, rank_priorities, generate_repair_plan, explain_severity, record_cost_feedback, get_learned_cost_multiplier
-from auth import login, register_citizen, verify_token, register_contractor, get_all_contractors, register_citizen_user
+from auth import login, register_citizen, verify_token, register_contractor, get_all_contractors, register_citizen_user, require_contractor, require_government
+from location_tracking import (
+    ContractorLocationPayload,
+    StopLocationPayload,
+    location_ws_manager,
+    validate_contractor_work_order,
+    upsert_contractor_location,
+    stop_contractor_location,
+    get_active_contractor_locations,
+)
 from fraud_detection import run_full_fraud_check
 from analytics_engine import generate_wall_of_shame, generate_heatmap_data, generate_priority_queue, generate_city_health_scores
 from predictive_engine import predict_all_detections, generate_area_forecast
@@ -54,6 +63,7 @@ app.add_middleware(
 # In-memory store for detections (hackathon — no DB needed)
 detection_store: list[dict] = []
 alert_store: list[dict] = []
+contractor_locations: dict[str, dict] = {}
 
 # ── Shared file store (lets 2 backend processes share state) ──
 SHARED_STORE_FILE = Path(__file__).parent / "shared_store.json"
@@ -64,6 +74,7 @@ def _persist_shared_store():
         SHARED_STORE_FILE.write_text(json.dumps({
             "citizen_reports": citizen_reports,
             "detection_store": detection_store,
+            "contractor_locations": contractor_locations,
         }, default=str))
     except Exception as e:
         print(f"[STORE] Persist error: {e}")
@@ -82,6 +93,10 @@ def _reload_shared_store():
         if shared_ds is not None:
             detection_store.clear()
             detection_store.extend(shared_ds)
+        shared_cl = data.get("contractor_locations")
+        if isinstance(shared_cl, dict):
+            contractor_locations.clear()
+            contractor_locations.update(shared_cl)
     except Exception as e:
         print(f"[STORE] Reload error: {e}")
 
@@ -330,7 +345,215 @@ async def update_contractor_task_status(
     })
 
     _persist_shared_store()
+    await _sync_tracking_on_report_change(report_id, target_report["status"])
     return {"id": report_id, "status": target_report["status"], "contractor_decision": target_report.get("contractor_decision"), "report": target_report, "proof": proof_info}
+
+
+async def _sync_tracking_on_report_change(report_id: str, new_status: str):
+    """Stop active contractor tracking if work order completes/declines, or update status."""
+    clean_status = str(new_status or "").lower().strip()
+    changed = False
+    stopped_ids = []
+    for username, rec in list(contractor_locations.items()):
+        if isinstance(rec, dict) and rec.get("is_active") and rec.get("work_order_id") == report_id:
+            if clean_status in ("fixed", "completed", "declined"):
+                stop_contractor_location(contractor_locations, username, f"work_order_{clean_status}")
+                stopped_ids.append(username)
+                changed = True
+            else:
+                rec["work_order_status"] = clean_status
+                changed = True
+    if changed:
+        _persist_shared_store()
+        active_list, _ = get_active_contractor_locations(contractor_locations, citizen_reports, detection_store)
+        await location_ws_manager.broadcast_to_inspectors({
+            "type": "location_stopped" if stopped_ids else "location_update",
+            "stopped_contractor_ids": stopped_ids,
+            "active_contractors": active_list,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        })
+
+
+# ============================================================
+# LIVE CONTRACTOR LOCATION TRACKING (REST + WEBSOCKET)
+# ============================================================
+
+@app.post("/contractor/location")
+async def update_contractor_location(
+    payload: ContractorLocationPayload,
+    contractor_user: dict = Depends(require_contractor),
+):
+    """Contractor sends live browser GPS coordinates for an active assigned work order."""
+    _reload_shared_store()
+    username = (contractor_user.get("sub") or "").strip().lower()
+    report = validate_contractor_work_order(username, payload.work_order_id, citizen_reports, detection_store)
+    record = upsert_contractor_location(contractor_locations, contractor_user, payload, report)
+    _persist_shared_store()
+
+    active_list, _ = get_active_contractor_locations(contractor_locations, citizen_reports, detection_store)
+    await location_ws_manager.broadcast_to_inspectors({
+        "type": "location_update",
+        "contractor": record,
+        "active_contractors": active_list,
+        "timestamp": record["updated_at"],
+    })
+    return {"status": "ok", "location": record}
+
+
+@app.post("/contractor/location/stop")
+async def stop_contractor_location_endpoint(
+    payload: Optional[StopLocationPayload] = None,
+    contractor_user: dict = Depends(require_contractor),
+):
+    """Contractor stops live GPS sharing."""
+    _reload_shared_store()
+    username = (contractor_user.get("sub") or "").strip().lower()
+    reason = payload.reason if payload and payload.reason else "contractor_stopped"
+    stopped = stop_contractor_location(contractor_locations, username, reason)
+    _persist_shared_store()
+
+    active_list, _ = get_active_contractor_locations(contractor_locations, citizen_reports, detection_store)
+    await location_ws_manager.broadcast_to_inspectors({
+        "type": "location_stopped",
+        "contractor_id": username,
+        "active_contractors": active_list,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    })
+    return {"status": "stopped", "contractor_id": username, "location": stopped}
+
+
+@app.get("/contractor/location/status")
+async def get_contractor_location_status(
+    contractor_user: dict = Depends(require_contractor),
+):
+    """Return the authenticated contractor's latest location sharing state."""
+    _reload_shared_store()
+    username = (contractor_user.get("sub") or "").strip().lower()
+    get_active_contractor_locations(contractor_locations, citizen_reports, detection_store)
+    return {"location": contractor_locations.get(username)}
+
+
+@app.get("/inspector/contractor-locations")
+async def list_active_contractor_locations(
+    _inspector_user: dict = Depends(require_government),
+):
+    """INSPECTOR: Get all active contractors with live GPS coordinates."""
+    _reload_shared_store()
+    active_list, changed = get_active_contractor_locations(contractor_locations, citizen_reports, detection_store)
+    if changed:
+        _persist_shared_store()
+    return {
+        "contractors": active_list,
+        "total": len(active_list),
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+@app.websocket("/ws/inspector/locations")
+async def ws_inspector_locations(websocket: WebSocket, token: Optional[str] = Query(default=None)):
+    """WebSocket stream of live contractor GPS locations for the Inspector Dashboard."""
+    if not token:
+        await websocket.close(code=1008)
+        return
+    try:
+        user = verify_token(token)
+        if user.get("role") not in ["government", "admin", "inspector"]:
+            await websocket.close(code=1008)
+            return
+    except HTTPException:
+        await websocket.close(code=1008)
+        return
+
+    await location_ws_manager.connect_inspector(websocket)
+    try:
+        _reload_shared_store()
+        active_list, changed = get_active_contractor_locations(contractor_locations, citizen_reports, detection_store)
+        if changed:
+            _persist_shared_store()
+        await websocket.send_json({
+            "type": "snapshot",
+            "active_contractors": active_list,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        })
+        while True:
+            msg = await websocket.receive_text()
+            if msg == "ping":
+                await websocket.send_json({"type": "pong", "timestamp": datetime.now(timezone.utc).isoformat()})
+    except WebSocketDisconnect:
+        location_ws_manager.disconnect_inspector(websocket)
+    except Exception:
+        location_ws_manager.disconnect_inspector(websocket)
+
+
+@app.websocket("/ws/contractor/location")
+async def ws_contractor_location(websocket: WebSocket, token: Optional[str] = Query(default=None)):
+    """WebSocket channel for authenticated contractors to stream live GPS coordinates."""
+    if not token:
+        await websocket.close(code=1008)
+        return
+    try:
+        user = verify_token(token)
+        if user.get("role") != "contractor":
+            await websocket.close(code=1008)
+            return
+    except HTTPException:
+        await websocket.close(code=1008)
+        return
+
+    username = (user.get("sub") or "").strip().lower()
+    await location_ws_manager.connect_contractor(username, websocket)
+    try:
+        while True:
+            raw = await websocket.receive_json()
+            if not isinstance(raw, dict):
+                continue
+            msg_type = raw.get("type")
+            if msg_type == "ping":
+                await websocket.send_json({"type": "pong", "timestamp": datetime.now(timezone.utc).isoformat()})
+            elif msg_type == "location_update":
+                try:
+                    payload = ContractorLocationPayload(
+                        latitude=raw.get("latitude"),
+                        longitude=raw.get("longitude"),
+                        work_order_id=str(raw.get("work_order_id") or ""),
+                        accuracy=raw.get("accuracy"),
+                        heading=raw.get("heading"),
+                        speed=raw.get("speed"),
+                        timestamp=raw.get("timestamp"),
+                    )
+                    _reload_shared_store()
+                    report = validate_contractor_work_order(username, payload.work_order_id, citizen_reports, detection_store)
+                    record = upsert_contractor_location(contractor_locations, user, payload, report)
+                    _persist_shared_store()
+                    active_list, _ = get_active_contractor_locations(contractor_locations, citizen_reports, detection_store)
+                    await location_ws_manager.broadcast_to_inspectors({
+                        "type": "location_update",
+                        "contractor": record,
+                        "active_contractors": active_list,
+                        "timestamp": record["updated_at"],
+                    })
+                    await websocket.send_json({"type": "ack", "updated_at": record["updated_at"], "work_order_id": record["work_order_id"]})
+                except HTTPException as exc:
+                    await websocket.send_json({"type": "error", "status_code": exc.status_code, "detail": exc.detail})
+                except Exception as exc:
+                    await websocket.send_json({"type": "error", "status_code": 400, "detail": str(exc)})
+            elif msg_type == "stop_tracking":
+                _reload_shared_store()
+                reason = str(raw.get("reason") or "contractor_stopped")
+                stop_contractor_location(contractor_locations, username, reason)
+                _persist_shared_store()
+                active_list, _ = get_active_contractor_locations(contractor_locations, citizen_reports, detection_store)
+                await location_ws_manager.broadcast_to_inspectors({
+                    "type": "location_stopped",
+                    "contractor_id": username,
+                    "active_contractors": active_list,
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                })
+                await websocket.send_json({"type": "stopped", "contractor_id": username})
+    except WebSocketDisconnect:
+        location_ws_manager.disconnect_contractor(username, websocket)
+    except Exception:
+        location_ws_manager.disconnect_contractor(username, websocket)
 
 
 @app.get("/sectors")
@@ -1713,6 +1936,7 @@ async def update_report_status(
             if status in ("fixed", "completed"):
                 r["fix_date"] = datetime.now(timezone.utc).isoformat()
             _persist_shared_store()
+            await _sync_tracking_on_report_change(report_id, status)
             return {"id": report_id, "status": status, "message": f"Status updated to {status}"}
 
     for r in detection_store:
@@ -1730,6 +1954,7 @@ async def update_report_status(
             if status in ("fixed", "completed"):
                 r["fix_date"] = datetime.now(timezone.utc).isoformat()
             _persist_shared_store()
+            await _sync_tracking_on_report_change(report_id, status)
             return {"id": report_id, "status": status, "message": f"Status updated to {status}"}
 
     raise HTTPException(404, "Report not found")

@@ -69,6 +69,13 @@ def get_current_user(request: Request) -> dict:
     return verify_token(token)
 
 
+def require_contractor(request: Request) -> dict:
+    user = get_current_user(request)
+    if user.get("role") != "contractor":
+        raise HTTPException(403, "Contractor access required")
+    return user
+
+
 def require_government(request: Request) -> dict:
     user = get_current_user(request)
     if user.get("role") not in ["government", "admin", "inspector"]:
@@ -141,6 +148,20 @@ def get_all_contractors() -> list[dict]:
         }
         for c in CONTRACTORS.values()
     ]
+
+def get_contractor_details(username: str) -> dict:
+    _load_contractors()
+    clean_username = (username or "").strip().lower()
+    c = CONTRACTORS.get(clean_username)
+    if not c:
+        return {"username": clean_username, "name": clean_username or "Contractor", "company": ""}
+    return {
+        "username": c.get("username", clean_username),
+        "name": c.get("name", clean_username),
+        "company": c.get("company", ""),
+        "department": c.get("department", "Contractor"),
+    }
+
 
 CITIZENS_FILE = Path(__file__).parent / "citizens_store.json"
 

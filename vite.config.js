@@ -38,6 +38,7 @@ export default defineConfig({
       '/admin': { target: 'https://localhost:8000', changeOrigin: true, secure: false },
       '/sectors': { target: 'https://localhost:8000', changeOrigin: true, secure: false },
       '/health': { target: 'https://localhost:8000', changeOrigin: true, secure: false },
+      '/ws': { target: 'https://localhost:8000', changeOrigin: true, secure: false, ws: true },
     }
   },
 })

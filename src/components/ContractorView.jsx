@@ -1,11 +1,15 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useMemo } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import {
   Wrench, CheckCircle, XCircle, Clock, AlertTriangle, MapPin,
   Upload, User, LogOut, ChevronRight, ChevronLeft, Activity, Camera,
   ShieldCheck, Loader2, FileCheck, Building2, HardHat, LayoutDashboard,
-  BarChart3, TrendingUp, DollarSign, Sparkles, FileText, RefreshCw
+  BarChart3, TrendingUp, DollarSign, Sparkles, FileText, RefreshCw,
+  Navigation, Radio, ShieldAlert, Square, Play
 } from "lucide-react";
+import { useContractorGpsTracker } from "@/hooks/useContractorGpsTracker";
+import { formatRelativeTime } from "@/lib/locationTracking";
+import LiveLocationMapModal from "./LiveLocationMapModal";
 
 const API_URL = import.meta.env.VITE_API_URL ?? "";
 
@@ -126,6 +130,47 @@ export default function ContractorView({ user, onLogout }) {
   const [completionNotes, setCompletionNotes] = useState("");
   const [updating, setUpdating] = useState(false);
   const [successMsg, setSuccessMsg] = useState("");
+  const [mapViewTask, setMapViewTask] = useState(null);
+
+  const isJobCompleted = (t) => {
+    if (!t) return false;
+    const s = String(t.status || "").toLowerCase();
+    const d = String(t.contractor_decision || "").toLowerCase();
+    return s === "fixed" || s === "completed" || s === "verified" || d === "completed";
+  };
+
+  const activeTasks = useMemo(() => tasks.filter(t => !isJobCompleted(t)), [tasks]);
+  const trackableTasks = useMemo(
+    () =>
+      activeTasks.filter(
+        (t) =>
+          String(t.status || "").toLowerCase() !== "declined" &&
+          String(t.contractor_decision || "").toLowerCase() !== "declined"
+      ),
+    [activeTasks]
+  );
+  const completedTasks = useMemo(() => tasks.filter(t => isJobCompleted(t)), [tasks]);
+
+  const {
+    isTracking,
+    trackedWorkOrderId,
+    setTrackedWorkOrderId,
+    permissionState,
+    gpsStatus,
+    gpsError,
+    lastCoords,
+    lastSyncedAt,
+    transportMode,
+    startTracking,
+    stopTracking,
+  } = useContractorGpsTracker(trackableTasks);
+
+  const [clockNow, setClockNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!isTracking) return;
+    const timer = setInterval(() => setClockNow(Date.now()), 5000);
+    return () => clearInterval(timer);
+  }, [isTracking]);
 
   useEffect(() => {
     fetchTasks();
@@ -135,7 +180,8 @@ export default function ContractorView({ user, onLogout }) {
     setLoading(true);
     try {
       const token = sessionStorage.getItem("crackwatch_token") || localStorage.getItem("crackwatch_token");
-      const res = await fetch(`${API_URL}/contractor/tasks`, {
+      const uname = user?.username ? `?username=${encodeURIComponent(user.username)}` : "";
+      const res = await fetch(`${API_URL}/contractor/tasks${uname}`, {
         headers: { Authorization: `Bearer ${token}` },
       });
       if (res.ok) {
@@ -150,6 +196,7 @@ export default function ContractorView({ user, onLogout }) {
     setUpdating(true);
     setSuccessMsg("");
     try {
+      const token = sessionStorage.getItem("crackwatch_token") || localStorage.getItem("crackwatch_token");
       const fd = new FormData();
       fd.append("status", newStatus);
       fd.append("notes", completionNotes || `Contractor updated status to ${newStatus}`);
@@ -159,10 +206,20 @@ export default function ContractorView({ user, onLogout }) {
 
       const res = await fetch(`${API_URL}/contractor/tasks/${taskId}/status`, {
         method: "POST",
+        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
         body: fd,
       });
 
       if (res.ok) {
+        if (
+          ["fixed", "completed", "declined"].includes(String(newStatus || "").toLowerCase()) &&
+          isTracking &&
+          trackedWorkOrderId === taskId
+        ) {
+          await stopTracking(
+            String(newStatus).toLowerCase() === "declined" ? "work_declined" : "work_completed"
+          );
+        }
         setSuccessMsg(`Task ${taskId} updated to ${newStatus}`);
         setActiveTask(null);
         setProofFile(null);
@@ -173,15 +230,12 @@ export default function ContractorView({ user, onLogout }) {
     setUpdating(false);
   };
 
-  const isJobCompleted = (t) => {
-    if (!t) return false;
-    const s = String(t.status || "").toLowerCase();
-    const d = String(t.contractor_decision || "").toLowerCase();
-    return s === "fixed" || s === "completed" || s === "verified" || d === "completed";
+  const handleLogoutClick = async () => {
+    if (isTracking) {
+      await stopTracking("contractor_logout");
+    }
+    onLogout();
   };
-
-  const activeTasks = tasks.filter(t => !isJobCompleted(t));
-  const completedTasks = tasks.filter(t => isJobCompleted(t));
 
   const activeCount = activeTasks.length;
   const completedCount = completedTasks.length;
@@ -284,25 +338,43 @@ export default function ContractorView({ user, onLogout }) {
             <h2 className="text-2xl font-extrabold text-[#e5e1e4] tracking-tight font-heading">
               {activeTab === "tasks" && "Assigned Repair Orders"}
               {activeTab === "completed" && "Completed Work Orders"}
+              {activeTab === "analytics" && "Work Analytics"}
               {activeTab === "profile" && "Company Profile"}
             </h2>
             <p className="text-sm text-zinc-500 mt-0.5 font-medium">
               {activeTab === "tasks" && "Work orders assigned by the Government Inspector"}
               {activeTab === "completed" && "Verified repair completions with uploaded proof"}
+              {activeTab === "analytics" && "Financial metrics and work order performance"}
               {activeTab === "profile" && "Contractor registration & company credentials"}
             </p>
           </div>
 
           <div className="flex items-center gap-4">
-            {/* Live Indicator */}
-            <div className="flex items-center gap-2 px-3 py-1.5 rounded-full bg-emerald-500/5 border border-emerald-500/20">
-              <motion.div
-                className="w-2 h-2 rounded-full bg-emerald-400"
-                animate={{ opacity: [1, 0.4, 1] }}
-                transition={{ duration: 2, repeat: Infinity }}
-              />
-              <span className="text-[11px] text-emerald-400 font-semibold tracking-wide">LIVE</span>
-            </div>
+            {/* Live GPS Sharing Indicator */}
+            {isTracking ? (
+              <div className="flex items-center gap-2 px-3 py-1.5 rounded-full bg-emerald-500/10 border border-emerald-500/30">
+                <motion.div
+                  className="w-2 h-2 rounded-full bg-emerald-400"
+                  animate={{ opacity: [1, 0.3, 1], scale: [1, 1.25, 1] }}
+                  transition={{ duration: 1.5, repeat: Infinity }}
+                />
+                <span className="text-[11px] text-emerald-400 font-bold tracking-wide">
+                  GPS LIVE · {trackedWorkOrderId}
+                </span>
+                <button
+                  onClick={() => stopTracking("header_stop")}
+                  className="ml-1 px-1.5 py-0.5 rounded bg-red-500/20 text-red-300 hover:bg-red-500/30 text-[10px] font-bold transition-colors cursor-pointer"
+                  title="Stop sharing live location"
+                >
+                  Stop
+                </button>
+              </div>
+            ) : (
+              <div className="flex items-center gap-2 px-3 py-1.5 rounded-full bg-white/[0.03] border border-white/10">
+                <div className="w-2 h-2 rounded-full bg-zinc-500" />
+                <span className="text-[11px] text-zinc-400 font-semibold tracking-wide">GPS OFF</span>
+              </div>
+            )}
 
             {/* Profile badge */}
             <div className="flex items-center gap-2 px-3.5 py-2 rounded-xl bg-[#4edea3]/5 border border-[#4edea3]/10">
@@ -314,8 +386,8 @@ export default function ContractorView({ user, onLogout }) {
 
             {/* Logout button */}
             <button
-              onClick={onLogout}
-              className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-white/40 hover:text-white hover:bg-white/[0.04] transition-colors text-xs font-semibold"
+              onClick={handleLogoutClick}
+              className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-white/40 hover:text-white hover:bg-white/[0.04] transition-colors text-xs font-semibold cursor-pointer"
             >
               <LogOut className="w-4 h-4" /> Sign Out
             </button>
@@ -336,6 +408,141 @@ export default function ContractorView({ user, onLogout }) {
                   <span className="px-3 py-1 rounded-full bg-[#4edea3]/10 text-[#4edea3] text-xs font-bold border border-[#4edea3]/20">
                     {activeCount} Active Jobs
                   </span>
+                </div>
+
+                {/* Live GPS Location & Privacy Control Panel */}
+                <div className={`rounded-2xl p-5 border transition-all space-y-4 ${
+                  isTracking
+                    ? "bg-emerald-500/[0.06] border-emerald-500/30"
+                    : gpsStatus === "error" || permissionState === "denied"
+                    ? "bg-red-500/[0.05] border-red-500/25"
+                    : "bg-white/[0.03] border-white/[0.07]"
+                }`}>
+                  <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+                    <div className="flex items-start gap-3">
+                      <div className={`w-10 h-10 rounded-xl flex items-center justify-center flex-shrink-0 border ${
+                        isTracking
+                          ? "bg-emerald-500/15 border-emerald-500/30 text-emerald-400"
+                          : "bg-[#5de6ff]/10 border-[#5de6ff]/20 text-[#5de6ff]"
+                      }`}>
+                        <Navigation className={`w-5 h-5 ${isTracking ? "animate-pulse" : ""}`} />
+                      </div>
+                      <div>
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <h4 className="text-sm font-bold text-white">Live GPS Location Sharing</h4>
+                          {isTracking ? (
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-extrabold uppercase bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 flex items-center gap-1">
+                              <Radio className="w-3 h-3 animate-pulse" />
+                              {transportMode === "websocket" ? "WebSocket Live" : "HTTPS Sync"}
+                            </span>
+                          ) : (
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase bg-white/10 text-white/50">
+                              Sharing Paused
+                            </span>
+                          )}
+                          {permissionState === "denied" && (
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase bg-red-500/20 text-red-300 border border-red-500/30">
+                              GPS Permission Denied
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[11px] text-white/45 mt-1">
+                          Privacy control: Real device GPS is shared with the Municipal Inspector only while an active work order is selected and stops automatically upon job completion or sign-out.
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2.5 flex-wrap">
+                      {trackableTasks.length > 0 && (
+                        <select
+                          value={trackedWorkOrderId}
+                          onChange={(e) => {
+                            const nextId = e.target.value;
+                            setTrackedWorkOrderId(nextId);
+                            if (isTracking) {
+                              startTracking(nextId);
+                            }
+                          }}
+                          className="bg-[#131315] text-white text-xs font-semibold px-3 py-2.5 rounded-xl border border-white/15 outline-none focus:border-[#4edea3]/50 cursor-pointer max-w-[230px]"
+                        >
+                          {trackableTasks.map((t) => (
+                            <option key={t.id} value={t.id}>
+                              {t.id} · {t.location?.name || t.location || "Work Site"}
+                            </option>
+                          ))}
+                        </select>
+                      )}
+
+                      {isTracking ? (
+                        <button
+                          type="button"
+                          onClick={() => stopTracking("contractor_stopped")}
+                          className="px-4 py-2.5 rounded-xl bg-red-500/15 border border-red-500/35 text-red-300 hover:bg-red-500/25 font-bold text-xs flex items-center gap-1.5 transition-all cursor-pointer"
+                        >
+                          <Square className="w-3.5 h-3.5 fill-current" /> Stop Sharing
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => startTracking()}
+                          disabled={trackableTasks.length === 0 || permissionState === "unsupported"}
+                          className={`px-4 py-2.5 rounded-xl font-bold text-xs flex items-center gap-1.5 transition-all ${
+                            trackableTasks.length === 0 || permissionState === "unsupported"
+                              ? "bg-white/5 border border-white/10 text-white/25 cursor-not-allowed"
+                              : "bg-gradient-to-r from-[#4edea3] to-[#5de6ff] text-[#0a1a0a] hover:opacity-90 cursor-pointer shadow-md shadow-[#4edea3]/15"
+                          }`}
+                        >
+                          <Play className="w-3.5 h-3.5 fill-current" />
+                          {permissionState === "denied" ? "Retry GPS Permission" : "Start Location Sharing"}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Error / Permission Denial Banner */}
+                  {gpsError && (
+                    <div className="flex items-start gap-2.5 p-3 rounded-xl bg-red-500/10 border border-red-500/25 text-xs text-red-200">
+                      <ShieldAlert className="w-4 h-4 text-red-400 flex-shrink-0 mt-0.5" />
+                      <div className="space-y-1">
+                        <p className="font-semibold text-red-300">{gpsError}</p>
+                        {permissionState === "denied" && (
+                          <p className="text-[11px] text-red-200/70">
+                            Click the lock/site-settings icon in your browser address bar, set Location to &quot;Allow&quot;, and click &quot;Retry GPS Permission&quot;.
+                          </p>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Active GPS Telemetry Strip */}
+                  {isTracking && (
+                    <div className="grid grid-cols-2 md:grid-cols-4 gap-3 pt-2 border-t border-white/[0.06] text-xs">
+                      <div className="p-2.5 rounded-xl bg-black/25 border border-white/[0.05]">
+                        <span className="text-[10px] text-white/40 uppercase font-bold block">Device GPS Coordinates</span>
+                        <span className="font-mono font-bold text-[#4edea3]">
+                          {lastCoords
+                            ? `${lastCoords.latitude.toFixed(5)}, ${lastCoords.longitude.toFixed(5)}`
+                            : "Acquiring GPS fix..."}
+                        </span>
+                      </div>
+                      <div className="p-2.5 rounded-xl bg-black/25 border border-white/[0.05]">
+                        <span className="text-[10px] text-white/40 uppercase font-bold block">GPS Accuracy</span>
+                        <span className="font-mono font-bold text-white">
+                          {lastCoords?.accuracy != null ? `±${Math.round(lastCoords.accuracy)} m` : "—"}
+                        </span>
+                      </div>
+                      <div className="p-2.5 rounded-xl bg-black/25 border border-white/[0.05]">
+                        <span className="text-[10px] text-white/40 uppercase font-bold block">Active Work Order</span>
+                        <span className="font-mono font-bold text-[#5de6ff]">{trackedWorkOrderId || "—"}</span>
+                      </div>
+                      <div className="p-2.5 rounded-xl bg-black/25 border border-white/[0.05]">
+                        <span className="text-[10px] text-white/40 uppercase font-bold block">Last Server Sync</span>
+                        <span className="font-semibold text-white">
+                          {lastSyncedAt ? formatRelativeTime(lastSyncedAt, clockNow) : "Syncing..."}
+                        </span>
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 {loading ? (
@@ -390,13 +597,47 @@ export default function ContractorView({ user, onLogout }) {
                                 )}
                               </div>
                               <p className="text-xs text-white/40 mt-1">{task.damage_type || task.assignment_notes || "Infrastructure repair job"}</p>
-                              <p className="text-[10px] text-white/25 mt-1 font-mono">Work Order ID: {task.id}</p>
+                              <div className="flex items-center gap-2 flex-wrap mt-1">
+                                <p className="text-[10px] text-white/25 font-mono">Work Order ID: {task.id}</p>
+                                {Number.isFinite(Number(task.location?.latitude ?? task.latitude)) &&
+                                  Number.isFinite(Number(task.location?.longitude ?? task.longitude)) && (
+                                    <button
+                                      type="button"
+                                      onClick={() => setMapViewTask(task)}
+                                      className="px-2 py-0.5 rounded-md bg-[#5de6ff]/10 border border-[#5de6ff]/30 text-[#5de6ff] text-[10px] font-bold hover:bg-[#5de6ff]/20 transition-colors cursor-pointer flex items-center gap-1"
+                                    >
+                                      <MapPin className="w-3 h-3" />
+                                      View Exact Site Map ({Number(task.location?.latitude ?? task.latitude).toFixed(5)}, {Number(task.location?.longitude ?? task.longitude).toFixed(5)})
+                                    </button>
+                                  )}
+                              </div>
                             </div>
                           </div>
 
-                          <div className="text-right flex-shrink-0">
-                            <span className="text-base font-extrabold text-[#4edea3] block">₹{getReportInspectorCost(task).toLocaleString()}</span>
-                            <span className="text-[9px] text-white/30 uppercase font-bold">Allocated Budget</span>
+                          <div className="text-right flex-shrink-0 space-y-2">
+                            <div>
+                              <span className="text-base font-extrabold text-[#4edea3] block">₹{getReportInspectorCost(task).toLocaleString()}</span>
+                              <span className="text-[9px] text-white/30 uppercase font-bold">Allocated Budget</span>
+                            </div>
+                            {contractorDecision !== "declined" && task.status !== "declined" && (
+                              isTracking && trackedWorkOrderId === task.id ? (
+                                <button
+                                  type="button"
+                                  onClick={() => stopTracking("task_card_stop")}
+                                  className="px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 text-[10px] font-bold flex items-center gap-1 ml-auto hover:bg-red-500/15 hover:border-red-500/35 hover:text-red-300 transition-colors cursor-pointer"
+                                >
+                                  <Radio className="w-3 h-3 animate-pulse" /> Sharing GPS · Stop
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => startTracking(task.id)}
+                                  className="px-2.5 py-1 rounded-lg bg-[#5de6ff]/10 border border-[#5de6ff]/30 text-[#5de6ff] text-[10px] font-bold flex items-center gap-1 ml-auto hover:bg-[#5de6ff]/20 transition-colors cursor-pointer"
+                                >
+                                  <Navigation className="w-3 h-3" /> Track GPS
+                                </button>
+                              )
+                            )}
                           </div>
                         </div>
 
@@ -858,7 +1099,7 @@ export default function ContractorView({ user, onLogout }) {
                   </div>
                 </div>
                 <motion.button
-                  onClick={onLogout}
+                  onClick={handleLogoutClick}
                   whileTap={{ scale: 0.97 }}
                   className="w-full py-3.5 rounded-xl bg-red-500/10 border border-red-500/20 text-red-400 text-sm font-semibold flex items-center justify-center gap-2 hover:bg-red-500/20 transition-all"
                 >
@@ -914,6 +1155,28 @@ export default function ContractorView({ user, onLogout }) {
           </motion.div>
         </div>
       )}
+      {/* EXACT SITE MAP MODAL */}
+      <LiveLocationMapModal
+        isOpen={Boolean(mapViewTask)}
+        onClose={() => setMapViewTask(null)}
+        mode="viewer"
+        latitude={mapViewTask?.location?.latitude ?? mapViewTask?.latitude}
+        longitude={mapViewTask?.location?.longitude ?? mapViewTask?.longitude}
+        locationName={mapViewTask?.location?.name || mapViewTask?.location_name || "Assigned Work Site"}
+        reportId={mapViewTask?.id}
+        title="Exact Work Order Location"
+        subtitle="Citizen-reported GPS pin & your live location (if sharing)"
+        contractorLocation={
+          isTracking && lastCoords
+            ? {
+                latitude: lastCoords.latitude,
+                longitude: lastCoords.longitude,
+                contractor_name: user?.name || user?.company || user?.username,
+                contractor_id: user?.username,
+              }
+            : null
+        }
+      />
     </div>
   );
 }
